@@ -71,6 +71,41 @@ conversation as its reference — with no tools, and the customers, ask,
 what was recorded and history as fenced data in the user turn; the message is
 only tidied here (whitespace, one wrapping pair of quotes, 600 at most).
 Wednesday checks it before sending, and sends its template when this fails.
+
+Apply mode (Alfred rebuild v2, PR 4b, 2026-12-01): Wednesday's own Alfred
+decides what a rep's texts mean and reads it back to the rep; once the rep
+says yes, Wednesday sends the CONFIRMED fields here, and they are saved
+exactly as a text's are — no model call.
+
+    POST /api/v1/alfred/text/  {"rep_id" | "rep_phone", "apply": {
+        "key": "alfred-apply:<proposal>:<version>",  // idempotency key, [A-Za-z0-9:._-]{8,100}
+        "asked_at": "2026-12-01T14:05:00Z",         // when the rep was asked to confirm (the newer-text guard)
+        "leads": [{                                 // 1..8 of the rep's leads, each once
+          "lead_id": 345,
+          "said": "Vera sold, $180/mo, 2 zones",   // what the rep said yes to, for this lead (≤ 1600)
+          "set": {"disposition", "sat", "follow_up_date", "follow_up_time", "call_notes", "total_cost",
+                  "monthly_cost", "adders", "post_appt_notes", "zones", "system"},   // any of these
+          "move": {"date": "YYYY-MM-DD", "time": "HH:MM"} | null}]}}
+    → 200 {"applied": true, "already_applied": false, "key": "...",
+           "leads": [{"lead_id": 345, "set": {...as written}, "appointment_move": {...} | null,
+                      "not_written": [...]}]}
+
+apply comes alone (no lead_id, text, context, confirm_move or compose). Each
+lead goes through the text's own checks and write: _find_lead (the rep's own
+or unassigned, not cancelled, in the window), read_answer (the disposition
+enum, real and future dates, the field limits, the call note's 19 words, the
+30-day future_contact rule and its reverse question, zones and system as
+labelled lines), then _write_exchange (the notes' labels merged under a lock,
+the exchange added to the transcript, the text's call log, the ownership
+guard) and _after_write (the org's disposition_changed webhooks). A refusal
+of any lead writes nothing for any lead. A newer text of a lead's logged
+since asked_at refuses the apply (the move confirmation's own guard). The
+call log stamped with the key is the record: sent again, it writes nothing
+("already_applied": true). A move is recorded with the exchange and
+returned, never written. Its only addition to a text's write: "call_notes": ""
+clears the call note (a correction replaces the old note). A value a text's
+write would cut short is refused (422), never shortened. Ventana keys only,
+like every mode; one count of the key's hour.
 """
 import copy
 import hashlib
@@ -109,6 +144,12 @@ MODEL = 'gpt-4o-mini'
 PENDING_SALT = 'maps.alfred_text.pending_move'
 PENDING_MAX_AGE = 72 * 3600     # seconds
 PENDING_TOKEN_MAX = 32000       # characters; a 1600-character text in any script fits
+# Apply mode (PR 4b): Wednesday's confirmed writes.
+APPLY_KEY = re.compile(r'[A-Za-z0-9:._-]{8,100}')
+APPLY_MAX_LEADS = 8
+APPLY_FIELDS = ('disposition', 'sat', 'follow_up_date', 'follow_up_time', 'call_notes', 'total_cost', 'monthly_cost',
+                'adders', 'post_appt_notes', 'zones', 'system')
+APPLY_SKEW = timedelta(minutes=5)   # asked_at is Wednesday's clock: a little ahead of Sutton's is not refused
 
 
 def _pending_key():
@@ -344,6 +385,13 @@ def _parse_body(request):
     if not isinstance(data, dict):
         raise _Refusal(400, 'The body must be a JSON object.')
 
+    if data.get('apply') is not None:
+        # Apply names its leads inside: a top-level lead_id, a text or another mode alongside it is refused.
+        rep_id, rep_phone = _rep_fields(data)
+        if any(data.get(other) is not None for other in ('lead_id', 'text', 'context', 'confirm_move', 'compose')):
+            raise _Refusal(400, 'Send apply alone, with no lead_id, text, context, confirm_move or compose.')
+        return {'rep_id': rep_id, 'rep_phone': rep_phone, 'apply': _parse_apply(data['apply'])}
+
     if data.get('compose') is not None:
         # Compose reads and writes no lead: lead_id is not needed, and ignored.
         rep_id, rep_phone = _rep_fields(data)
@@ -493,6 +541,61 @@ def _parse_recorded(raw):
             'follow_up': _compose_str(raw.get('follow_up'), 'compose.recorded.follow_up', limit),
             'fields': {f: _compose_str(fields.get(f), f'compose.recorded.fields.{f}', limit)
                        for f, _ in RECORDED_FIELDS}}
+
+
+def _parse_apply(raw):
+    """apply: {key, asked_at, leads: [{lead_id, said, set, move}]}, checked for shape only. What the values may be
+    is read_answer's to say, as for a text."""
+    if not isinstance(raw, dict):
+        raise _Refusal(400, 'apply must be an object.')
+    if set(raw) - {'key', 'asked_at', 'leads'}:
+        raise _Refusal(400, 'apply holds only key, asked_at and leads.')
+    key = raw.get('key')
+    if not isinstance(key, str) or not APPLY_KEY.fullmatch(key):
+        raise _Refusal(400, 'apply.key must be 8 to 100 letters, digits or : . _ -')
+    try:
+        asked_at = datetime.fromisoformat(raw['asked_at'].replace('Z', '+00:00')) \
+            if isinstance(raw.get('asked_at'), str) else None
+    except (ValueError, OverflowError):
+        asked_at = None
+    if asked_at is None or asked_at.tzinfo is None:
+        raise _Refusal(400, 'apply.asked_at must be a moment with its time zone.')
+    leads = raw.get('leads')
+    if not isinstance(leads, list) or not 1 <= len(leads) <= APPLY_MAX_LEADS:
+        raise _Refusal(400, f'apply.leads must be a list of 1 to {APPLY_MAX_LEADS} leads.')
+    parsed, seen = [], set()
+    for i, item in enumerate(leads):
+        what = f'apply.leads[{i}]'
+        if not isinstance(item, dict) or set(item) - {'lead_id', 'said', 'set', 'move'}:
+            raise _Refusal(400, f'{what} must be an object of lead_id, said, set and move.')
+        lead_id = _int(item.get('lead_id'))
+        if lead_id is None:
+            raise _Refusal(400, f'{what}.lead_id (the Sutton lead id) is required.')
+        if lead_id in seen:
+            raise _Refusal(400, f'{what}.lead_id names a lead twice.')
+        seen.add(lead_id)
+        said = item.get('said')
+        if not isinstance(said, str) or not _short(said, MAX_TEXT + 1):
+            raise _Refusal(400, f"{what}.said (what the rep said yes to) is required.")
+        said = _short(said, MAX_TEXT + 1)
+        if len(said) > MAX_TEXT:
+            raise _Refusal(400, f'{what}.said is longer than {MAX_TEXT} characters.')
+        fields = item.get('set')
+        if fields is None:
+            fields = {}
+        if not isinstance(fields, dict) or set(fields) - set(APPLY_FIELDS):
+            raise _Refusal(400, f'{what}.set holds only: {", ".join(APPLY_FIELDS)}.')
+        for field, value in fields.items():
+            if not (isinstance(value, bool) if field == 'sat' else isinstance(value, str)):
+                raise _Refusal(400, f'{what}.set.{field} must be {"true or false" if field == "sat" else "a string"}.')
+        move = item.get('move')
+        if move is not None and not (isinstance(move, dict) and set(move) == {'date', 'time'}
+                                     and all(isinstance(move[k], str) and move[k].strip() for k in move)):
+            raise _Refusal(400, f'{what}.move must be {{"date": "YYYY-MM-DD", "time": "HH:MM"}} or null.')
+        if not fields and move is None:
+            raise _Refusal(400, f'{what} has nothing to save.')
+        parsed.append({'lead_id': lead_id, 'said': said, 'set': dict(fields), 'move': move})
+    return {'key': key, 'asked_at': asked_at, 'leads': parsed}
 
 
 def _find_rep(rep_id, rep_phone):
@@ -1239,6 +1342,12 @@ def _write_exchange(lead, rep, writes, exchange, summary, log_suffix='', labels=
     return written
 
 
+def _texts_since(lead, since):
+    """The lead's text exchanges logged at or after `since`: each written exchange's call log is its record. A move
+    confirmation and an apply are refused while one is newer than what the rep confirmed."""
+    return VoiceCallLog.objects.filter(channel='text', transcript__startswith=f'Lead #{lead.id} ', created_at__gte=since)
+
+
 def _after_write(lead, rep, writes):
     logger.info(f'Alfred by text: lead {lead.id} set {sorted(writes)} for {rep.name}')
     # Like each write a call makes, every write fires the org's disposition
@@ -1271,13 +1380,12 @@ def _confirm_move(token, rep, lead):
     except (KeyError, TypeError, ValueError):
         return bad
     marker = f'\n[move confirmed · {p["pid"]}]'
-    stamp = f'Lead #{lead.id} '
     done = {'summary': p['summary'], 'next_question': p['next_question'], 'appointment_move': p['move'],
             'still_empty': p['still_empty'], 'understood': True, 'pending': None, 'confirmed': True}
     with transaction.atomic():
         # One confirmation at a time per lead; its call log is the record that it was applied.
         Lead.objects.select_for_update().filter(id=lead.id).first()
-        logs = VoiceCallLog.objects.filter(channel='text', transcript__startswith=stamp, created_at__gte=p['issued'])
+        logs = _texts_since(lead, p['issued'])
         if logs.filter(transcript__endswith=marker).exists():
             return JsonResponse({'set': {}, **done, 'already_applied': True})
         # A newer text of this lead's was read meanwhile: applying the older
@@ -1292,6 +1400,115 @@ def _confirm_move(token, rep, lead):
     if written:
         _after_write(lead, rep, written)
     return JsonResponse({'set': _serialize(written), **done, 'already_applied': False})
+
+
+class _ApplyProblems(_Refusal):
+    """An apply whose values read_answer refused: each lead's problems, with the question a text would ask."""
+
+    def __init__(self, problems):
+        super().__init__(422, "Sutton's checks refused part of this; nothing was saved.")
+        self.problems = problems
+
+
+def _any_lead_stamp(ids):
+    """The call logs of any of these leads (each starts "Lead #<id> ")."""
+    q = Q()
+    for lead_id in ids:
+        q |= Q(transcript__startswith=f'Lead #{lead_id} ')
+    return q
+
+
+def _too_long(field, value):
+    """True when a text's write would cut this confirmed value short (read_answer's limits): an apply refuses it
+    instead, so nothing is saved other than what the rep said yes to."""
+    words = ' '.join(value.split())
+    if field == 'call_notes':
+        return len(words) > 200 or len(words.split()) > CALL_NOTE_WORDS
+    if field in NOTE_LABELS:
+        return len(words) > NOTE_LIMITS[field]
+    return field in FIELD_LIMITS and len(value.strip()) > FIELD_LIMITS[field]
+
+
+def _apply(spec, rep, now):
+    """Apply mode (the module's doc): Wednesday's confirmed writes for one rep's leads, saved the way a text's are,
+    all or none, exactly once per key. No model call. Nothing goes to anyone but the org's own webhooks, as for a
+    text."""
+    asked_at = spec['asked_at']
+    key, today, stamp = spec['key'], now.astimezone(EASTERN).date(), now.astimezone(EASTERN)
+    marker = f'\n[apply · {key}]'
+    ids = [item['lead_id'] for item in spec['leads']]
+    out, done = [], []
+    try:
+        with transaction.atomic():
+            # One apply (or text) at a time per lead, locked in id order so two applies naming the same leads never
+            # deadlock. Org-scoped: another org's lead is never locked, and _find_lead refuses it as unknown.
+            list(Lead.objects.select_for_update().filter(id__in=ids).order_by('id').values_list('id', flat=True))
+            # Sent before (a retry): its call logs are the record, and nothing is written twice. First, before any
+            # other check, so a retry of a saved apply is never told "nothing was saved" (asked_at grown old, a lead
+            # cancelled since). Every lead must carry the key: a key reused with other leads is refused.
+            logged = set()
+            for log in VoiceCallLog.objects.filter(channel='text', rep=rep, transcript__endswith=marker,
+                                                   created_at__gte=asked_at - APPLY_SKEW).filter(_any_lead_stamp(ids)):
+                logged.update(i for i in ids if log.transcript.startswith(f'Lead #{i} '))
+            if logged:
+                if logged != set(ids):
+                    raise _Refusal(409, 'That key was used for other leads; nothing was saved.')
+                return JsonResponse({'applied': True, 'already_applied': True, 'key': key, 'leads': [
+                    {'lead_id': i, 'set': {}, 'appointment_move': None, 'not_written': []} for i in ids]})
+            if asked_at > now + APPLY_SKEW:
+                raise _Refusal(400, 'apply.asked_at is in the future; nothing was saved.')
+            if asked_at < now - timedelta(seconds=PENDING_MAX_AGE):
+                raise _Refusal(410, 'That confirmation is too old; nothing was saved.')
+            plans, problems = [], []
+            for item in spec['leads']:
+                try:
+                    lead = _find_lead(item['lead_id'], rep, now)      # read under the lock
+                except _Refusal as refusal:
+                    raise _Refusal(refusal.status, f"Lead {item['lead_id']}: {refusal.error} Nothing was saved.")
+                # A value a text's write would cut short is refused, not shortened: only what the rep said yes to.
+                problems += [{'lead_id': lead.id, 'field': f, 'question': f'That {f.replace("_", " ")} is too long to save.'}
+                             for f, v in item['set'].items() if isinstance(v, str) and _too_long(f, v)]
+                args = {'understood': True, **item['set']}
+                if item['move']:
+                    args.update(appointment_moved_to_date=item['move']['date'],
+                                appointment_moved_to_time=item['move']['time'])
+                # The text's own reading of the values. Its text is what the rep said yes to, so the weekday guard
+                # still holds a date that is on none of the weekdays it names (and the date it names excuses it).
+                answer = read_answer(args, lead, today, item['said'])
+                problems += [{'lead_id': lead.id, 'field': f, 'question': q} for f, q in answer['problems']]
+                writes, labels = answer['writes'], answer['labels']
+                if isinstance(item['set'].get('call_notes'), str) and not item['set']['call_notes'].strip():
+                    writes['call_notes'] = ''       # a correction replaces the old note: none
+                not_written = [f for f in item['set'] if (NOTE_LABELS[f] not in labels if f in NOTE_LABELS
+                                                          else f not in writes)]
+                summary = (writes.get('call_notes') or ('' if 'call_notes' in writes else lead.call_notes)
+                           or item['said'])[:300]
+                exchange = f"[Text {stamp:%m/%d %I:%M %p}] {rep.name} said yes to: {item['said']}\nAlfred: Saved."
+                plans.append((lead, writes, labels, answer['move'], not_written, summary, exchange))
+            if problems:
+                raise _ApplyProblems(problems)
+            for lead, *_ in plans:
+                # The move confirmation's guard: an exchange read after the rep was asked would be overwritten.
+                # (asked_at is Wednesday's clock and created_at Sutton's; both NTP-kept, so a skew of a second
+                # could only miss a text logged within that second of the ask.)
+                if _texts_since(lead, asked_at).exists():
+                    raise _Refusal(409, f'Lead {lead.id} has a newer text since this was confirmed; nothing was saved.')
+            for lead, writes, labels, move, not_written, summary, exchange in plans:
+                written = _write_exchange(lead, rep, writes, exchange, summary, log_suffix=marker, labels=labels)
+                if written is None:
+                    raise _Refusal(409, f'Lead {lead.id} changed hands just now; nothing was saved.')
+                done.append((lead, written))
+                out.append({'lead_id': lead.id, 'set': _serialize(written), 'appointment_move': move,
+                            'not_written': not_written})
+    except _ApplyProblems as refusal:
+        return JsonResponse({'error': refusal.error, 'problems': refusal.problems}, status=refusal.status)
+    except _Refusal as refusal:
+        return JsonResponse({'error': refusal.error}, status=refusal.status)
+    # Committed: each lead's disposition webhooks, as a text's write fires them.
+    for lead, written in done:
+        if written:
+            _after_write(lead, rep, written)
+    return JsonResponse({'applied': True, 'already_applied': False, 'key': key, 'leads': out})
 
 
 def _compose(compose, rep, now):
@@ -1344,6 +1561,8 @@ def alfred_text(request):
         rep = _find_rep(body['rep_id'], body['rep_phone'])
         if body.get('compose'):
             return _compose(body['compose'], rep, now)
+        if body.get('apply'):
+            return _apply(body['apply'], rep, now)
         lead = _find_lead(body['lead_id'], rep, now)
     except _Refusal as refusal:
         return JsonResponse({'error': refusal.error}, status=refusal.status)
