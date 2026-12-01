@@ -103,7 +103,8 @@ since asked_at refuses the apply (the move confirmation's own guard). The
 call log stamped with the key is the record: sent again, it writes nothing
 ("already_applied": true). A move is recorded with the exchange and
 returned, never written. Its only addition to a text's write: "call_notes": ""
-clears the call note (a correction replaces the old note). Ventana keys only,
+clears the call note (a correction replaces the old note). A value a text's
+write would cut short is refused (422), never shortened. Ventana keys only,
 like every mode; one count of the key's hour.
 """
 import copy
@@ -589,7 +590,7 @@ def _parse_apply(raw):
                 raise _Refusal(400, f'{what}.set.{field} must be {"true or false" if field == "sat" else "a string"}.')
         move = item.get('move')
         if move is not None and not (isinstance(move, dict) and set(move) == {'date', 'time'}
-                                     and all(isinstance(move[k], str) for k in move)):
+                                     and all(isinstance(move[k], str) and move[k].strip() for k in move)):
             raise _Refusal(400, f'{what}.move must be {{"date": "YYYY-MM-DD", "time": "HH:MM"}} or null.')
         if not fields and move is None:
             raise _Refusal(400, f'{what} has nothing to save.')
@@ -1417,15 +1418,22 @@ def _any_lead_stamp(ids):
     return q
 
 
+def _too_long(field, value):
+    """True when a text's write would cut this confirmed value short (read_answer's limits): an apply refuses it
+    instead, so nothing is saved other than what the rep said yes to."""
+    words = ' '.join(value.split())
+    if field == 'call_notes':
+        return len(words) > 200 or len(words.split()) > CALL_NOTE_WORDS
+    if field in NOTE_LABELS:
+        return len(words) > NOTE_LIMITS[field]
+    return field in FIELD_LIMITS and len(value.strip()) > FIELD_LIMITS[field]
+
+
 def _apply(spec, rep, now):
     """Apply mode (the module's doc): Wednesday's confirmed writes for one rep's leads, saved the way a text's are,
     all or none, exactly once per key. No model call. Nothing goes to anyone but the org's own webhooks, as for a
     text."""
     asked_at = spec['asked_at']
-    if asked_at > now + APPLY_SKEW:
-        return JsonResponse({'error': 'apply.asked_at is in the future; nothing was saved.'}, status=400)
-    if asked_at < now - timedelta(seconds=PENDING_MAX_AGE):
-        return JsonResponse({'error': 'That confirmation is too old; nothing was saved.'}, status=410)
     key, today, stamp = spec['key'], now.astimezone(EASTERN).date(), now.astimezone(EASTERN)
     marker = f'\n[apply · {key}]'
     ids = [item['lead_id'] for item in spec['leads']]
@@ -1435,26 +1443,41 @@ def _apply(spec, rep, now):
             # One apply (or text) at a time per lead, locked in id order so two applies naming the same leads never
             # deadlock. Org-scoped: another org's lead is never locked, and _find_lead refuses it as unknown.
             list(Lead.objects.select_for_update().filter(id__in=ids).order_by('id').values_list('id', flat=True))
-            # Sent before (a retry): its call logs are the record, and nothing is written twice.
-            if VoiceCallLog.objects.filter(channel='text', transcript__endswith=marker).filter(_any_lead_stamp(ids)).exists():
+            # Sent before (a retry): its call logs are the record, and nothing is written twice. First, before any
+            # other check, so a retry of a saved apply is never told "nothing was saved" (asked_at grown old, a lead
+            # cancelled since). Every lead must carry the key: a key reused with other leads is refused.
+            logged = set()
+            for log in VoiceCallLog.objects.filter(channel='text', rep=rep, transcript__endswith=marker,
+                                                   created_at__gte=asked_at - APPLY_SKEW).filter(_any_lead_stamp(ids)):
+                logged.update(i for i in ids if log.transcript.startswith(f'Lead #{i} '))
+            if logged:
+                if logged != set(ids):
+                    raise _Refusal(409, 'That key was used for other leads; nothing was saved.')
                 return JsonResponse({'applied': True, 'already_applied': True, 'key': key, 'leads': [
                     {'lead_id': i, 'set': {}, 'appointment_move': None, 'not_written': []} for i in ids]})
+            if asked_at > now + APPLY_SKEW:
+                raise _Refusal(400, 'apply.asked_at is in the future; nothing was saved.')
+            if asked_at < now - timedelta(seconds=PENDING_MAX_AGE):
+                raise _Refusal(410, 'That confirmation is too old; nothing was saved.')
             plans, problems = [], []
             for item in spec['leads']:
                 try:
                     lead = _find_lead(item['lead_id'], rep, now)      # read under the lock
                 except _Refusal as refusal:
                     raise _Refusal(refusal.status, f"Lead {item['lead_id']}: {refusal.error} Nothing was saved.")
+                # A value a text's write would cut short is refused, not shortened: only what the rep said yes to.
+                problems += [{'lead_id': lead.id, 'field': f, 'question': f'That {f.replace("_", " ")} is too long to save.'}
+                             for f, v in item['set'].items() if isinstance(v, str) and _too_long(f, v)]
                 args = {'understood': True, **item['set']}
                 if item['move']:
                     args.update(appointment_moved_to_date=item['move']['date'],
                                 appointment_moved_to_time=item['move']['time'])
-                # The text's own reading of the values (no text: the dates are the rep's confirmed ones, so the
-                # weekday guard, which checks a model's date against the rep's words, has nothing to hold).
-                answer = read_answer(args, lead, today)
+                # The text's own reading of the values. Its text is what the rep said yes to, so the weekday guard
+                # still holds a date that is on none of the weekdays it names (and the date it names excuses it).
+                answer = read_answer(args, lead, today, item['said'])
                 problems += [{'lead_id': lead.id, 'field': f, 'question': q} for f, q in answer['problems']]
                 writes, labels = answer['writes'], answer['labels']
-                if item['set'].get('call_notes') == '':
+                if isinstance(item['set'].get('call_notes'), str) and not item['set']['call_notes'].strip():
                     writes['call_notes'] = ''       # a correction replaces the old note: none
                 not_written = [f for f in item['set'] if (NOTE_LABELS[f] not in labels if f in NOTE_LABELS
                                                           else f not in writes)]
@@ -1466,6 +1489,8 @@ def _apply(spec, rep, now):
                 raise _ApplyProblems(problems)
             for lead, *_ in plans:
                 # The move confirmation's guard: an exchange read after the rep was asked would be overwritten.
+                # (asked_at is Wednesday's clock and created_at Sutton's; both NTP-kept, so a skew of a second
+                # could only miss a text logged within that second of the ask.)
                 if _texts_since(lead, asked_at).exists():
                     raise _Refusal(409, f'Lead {lead.id} has a newer text since this was confirmed; nothing was saved.')
             for lead, writes, labels, move, not_written, summary, exchange in plans:

@@ -43,8 +43,8 @@ class ApplyBase(AlfredTextBase):
         return VoiceCallLog.all_objects.filter(channel='text')
 
     def before_the_next_ask(self):
-        """The call logs so far, dated before the next apply's asked_at (NOW - 1 s): created_at is the real clock,
-        not the test's NOW, so without this every earlier exchange would read as newer than the rep's yes."""
+        """The call logs so far, dated an hour before NOW: the patched clock stamps created_at with NOW itself, so an
+        earlier exchange would otherwise read as newer than the next apply's asked_at (NOW - 1 s)."""
         VoiceCallLog.all_objects.update(created_at=NOW - dt.timedelta(hours=1))
 
 
@@ -153,7 +153,7 @@ class ApplyTests(ApplyBase):
             self.assertEqual(r.status_code, 422, fields)
             self.assertEqual(r.json()['problems'][0]['lead_id'], self.lead.id)
             self.assertEqual(r.json()['problems'][0]['field'], field)
-        r = self.apply([self.one(move={'date': '2026-10-22', 'time': ''})])
+        r = self.apply([self.one(move={'date': '2026-10-19', 'time': '18:00'})])          # a move into the past
         self.assertEqual((r.status_code, r.json()['problems'][0]['question']), (422, alfred_text.ASK_MOVE))
         self.assertEqual(self.snapshot(self.lead), before)
         self.assertFalse(self.texts().exists())
@@ -190,7 +190,10 @@ class ApplyTests(ApplyBase):
 
     def test_the_call_note_is_kept_under_20_words_and_a_correction_clears_it(self):
         Lead.all_objects.filter(id=self.lead.id).update(call_notes='Sold, signed everything')
-        self.apply([self.one({'call_notes': ' '.join(['word'] * 30)})])
+        r = self.apply([self.one({'call_notes': ' '.join(['word'] * 20)})])          # never cut short: refused
+        self.assertEqual((r.status_code, r.json()['problems'][0]['field']), (422, 'call_notes'))
+        self.assertEqual(self.fresh().call_notes, 'Sold, signed everything')
+        self.apply([self.one({'call_notes': ' '.join(['word'] * 19)})])
         self.assertEqual(self.fresh().call_notes, ' '.join(['word'] * 19))
         self.before_the_next_ask()
         r = self.apply([self.one({'disposition': 'follow_up', 'call_notes': ''})], key=KEY[:-1] + '6',
@@ -280,6 +283,8 @@ class ApplyTests(ApplyBase):
             {'key': KEY, 'asked_at': ASKED.isoformat(), 'leads': [dict(good, set={'total_cost': 9800})]},
             {'key': KEY, 'asked_at': ASKED.isoformat(), 'leads': [dict(good, set={})]},
             {'key': KEY, 'asked_at': ASKED.isoformat(), 'leads': [dict(good, move={'date': '2026-10-22'})]},
+            {'key': KEY, 'asked_at': ASKED.isoformat(), 'leads': [dict(good, set={}, move={'date': '', 'time': ''})]},
+            {'key': KEY, 'asked_at': ASKED.isoformat(), 'leads': [dict(good, move={'date': '2026-10-22', 'time': ' '})]},
             {'key': KEY, 'asked_at': ASKED.isoformat(), 'leads': [dict(good, lead_id='²')]},
             {'key': KEY, 'asked_at': ASKED.isoformat(), 'leads': [dict(good, cancelled=True)]},
         ]
@@ -309,21 +314,108 @@ class ApplyTests(ApplyBase):
         self.model.fixed = {'understood': True, 'disposition': 'cancel_door', 'sat': False, 'call_notes': 'Wants another day',
                             'appointment_moved_to_date': '2026-10-22', 'appointment_moved_to_time': '18:00'}
         token = self.text('cancelled, wants Thursday at 6').json()['pending']['token']
-        self.assertEqual(self.apply([self.one({'adders': 'Battery'})], asked_at=NOW - dt.timedelta(seconds=1)).status_code, 200)
+        self.now.return_value = NOW + dt.timedelta(seconds=1)       # the apply's log a second after the token
+        self.assertEqual(self.apply([self.one({'adders': 'Battery'})], asked_at=NOW).status_code, 200)
         r = Client().post(URL, content_type='application/json', HTTP_AUTHORIZATION=f'Bearer {self.v_tenant.api_key}',
                           data=json.dumps({'rep_id': self.v_rep.id, 'lead_id': self.lead.id, 'confirm_move': token}))
         self.assertEqual(r.status_code, 409)
+
+
+class ApplyReviewTests(ApplyBase):
+    """The two reviews' cases (PR #16)."""
+
+    def second(self):
+        return Lead.all_objects.create(address='12 Ventana Way', homeowner_name='Walt Second', phone_number='6175551113',
+                                       appointment_datetime=APPOINTMENT, organization=self.ventana)
+
+    def test_a_retry_after_72_hours_still_reads_already_applied(self):
+        self.assertEqual(self.apply([self.one({'adders': 'Battery'})]).status_code, 200)
+        self.now.return_value = NOW + dt.timedelta(hours=73)
+        Lead.all_objects.filter(id=self.lead.id).update(cancelled=True)        # and the lead cancelled since
+        r = self.apply([self.one({'adders': 'Battery'})])
+        self.assertEqual((r.status_code, r.json()['already_applied']), (200, True))
+
+    def test_a_key_reused_with_other_leads_is_refused(self):
+        walt = self.second()
+        self.apply([self.one({'adders': 'Battery'})])
+        r = self.apply([self.one({'adders': 'Battery'}), self.one({'adders': 'Solar'}, lead=walt)])
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.fresh(walt).adders, '')
+
+    def test_another_reps_same_key_is_not_their_apply(self):
+        self.apply([self.one({'adders': 'Battery'})])
+        r = Client().post(URL, content_type='application/json', HTTP_AUTHORIZATION=f'Bearer {self.v_tenant.api_key}',
+                          data=json.dumps({'rep_id': self.v_rep2.id, 'apply': {'key': KEY, 'asked_at': ASKED.isoformat(),
+                                           'leads': [self.one({'adders': 'Heat pump'}, lead=self.others_lead)]}}))
+        self.assertEqual((r.status_code, r.json()['already_applied']), (200, False))
+        self.assertEqual(self.fresh(self.others_lead).adders, 'Heat pump')
+
+    def test_a_newer_text_on_the_second_lead_only_refuses_both(self):
+        walt = self.second()
+        VoiceCallLog.all_objects.create(rep=self.v_rep, caller_number='6175550001', channel='text',
+                                        transcript=f'Lead #{walt.id} (Walt Second)\nnewer', organization=self.ventana)
+        r = self.apply([self.one({'disposition': 'sale'}), self.one({'disposition': 'no_sale'}, lead=walt)])
+        self.assertEqual(r.status_code, 409)
+        self.assertIn(f'Lead {walt.id}', r.json()['error'])
+        self.assertEqual((self.fresh().disposition, self.fresh(walt).disposition), ('', ''))
+
+    def test_a_refused_value_on_the_second_lead_refuses_both(self):
+        walt = self.second()
+        r = self.apply([self.one({'disposition': 'sale'}), self.one({'follow_up_date': '2026-10-01'}, lead=walt)])
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual([p['lead_id'] for p in r.json()['problems']], [walt.id])
+        self.assertEqual(self.fresh().disposition, '')
+        self.assertFalse(self.texts().exists())
+
+    def test_a_value_a_text_would_cut_short_is_refused(self):
+        Lead.all_objects.filter(id=self.lead.id).update(disposition='sale')
+        before = self.snapshot(self.lead)
+        for fields in ({'adders': 'x' * 2001}, {'total_cost': '9' * 101}, {'monthly_cost': '$' + '1' * 100},
+                       {'zones': '2' * 41}, {'system': 'h' * 201}, {'call_notes': 'x' * 201}):
+            r = self.apply([self.one(fields)])
+            self.assertEqual((r.status_code, r.json()['problems'][0]['field']), (422, next(iter(fields))), fields)
+        self.assertEqual(self.snapshot(self.lead), before)
+        r = self.apply([self.one({'adders': 'x' * 2000, 'total_cost': '9' * 100})])
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(self.fresh().adders), 2000)
+
+    def test_the_weekday_guard_reads_what_the_rep_said_yes_to(self):
+        # the read-back says Friday, the date is a Thursday: held with the text's own offer, nothing saved
+        r = self.apply([self.one({'follow_up_date': '2026-10-22', 'follow_up_time': '18:00'}, said='Vera follow up Fri 6 PM')])
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(r.json()['problems'][0]['question'], 'Follow up Friday, October 23 at 6:00 PM?')
+        # Wednesday's read-back names the day and its date: the date it names stands
+        r = self.apply([self.one({'disposition': 'follow_up', 'follow_up_date': '2026-10-22', 'follow_up_time': '18:00'},
+                                 said='Vera follow up Thu Oct 22 6 PM')])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.fresh().follow_up_date, dt.date(2026, 10, 22))
+
+    def test_a_system_that_repeats_the_product_is_named_not_written(self):
+        r = self.apply([self.one({'disposition': 'sale', 'system': 'HVAC'})])
+        self.assertEqual(r.json()['leads'][0]['not_written'], ['system'])
+
+    def test_blank_call_notes_clear_too(self):
+        Lead.all_objects.filter(id=self.lead.id).update(call_notes='Old note')
+        r = self.apply([self.one({'disposition': 'follow_up', 'call_notes': '   '})])
+        self.assertEqual((r.json()['leads'][0]['not_written'], self.fresh().call_notes), ([], ''))
 
 
 class ApplyIsolationTests(ApplyBase):
     """Team Sunshine is never reached, and apply sends nothing to anyone."""
     stub_webhooks = False
 
+    def setUp(self):
+        super().setUp()
+        # the real fire_webhooks, its 60 s timer caught: nothing a refused request scheduled can fire unseen
+        self.timers = _ImmediateTimers()
+        self.start(mock.patch('maps.views.threading.Timer', self.timers))
+        self.before = {x.pk: self.snapshot(x) for x in Lead.all_objects.order_by('pk')}
+
     def assertRefusedUntouched(self, r, status=403):
         self.assertEqual(r.status_code, status, r.content)
         self.assertFalse(VoiceCallLog.all_objects.exists())
-        self.assertEqual(self.fresh().disposition, '')
-        self.assertEqual(self.fresh(self.s_lead).disposition, '')
+        self.assertEqual({x.pk: self.snapshot(x) for x in Lead.all_objects.order_by('pk')}, self.before)
+        self.assertEqual(self.timers.pending, [])
         self.assertEqual(self.model.calls, [])
 
     def test_a_team_sunshine_key_is_refused(self):
@@ -348,34 +440,58 @@ class ApplyIsolationTests(ApplyBase):
         self.assertRefusedUntouched(self.apply([self.one({'disposition': 'sale'}),
                                                 self.one({'disposition': 'sale'}, lead=self.s_lead)]), status=404)
 
+    def test_every_query_on_leads_and_call_logs_is_ventanas(self):
+        """The scoped managers: on PostgreSQL the lock (SELECT … FOR UPDATE) and every read and write of a lead or a
+        call log name Ventana's org — never Team Sunshine's, never none (an unscoped manager would lock its rows)."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        with CaptureQueriesContext(connection) as refused:
+            self.apply([self.one({'disposition': 'sale'}), self.one({'disposition': 'sale'}, lead=self.s_lead)])
+        with CaptureQueriesContext(connection) as saved:
+            self.assertEqual(self.apply([self.one({'disposition': 'sale', 'zones': '2'})]).status_code, 200)
+        touched = [q['sql'] for q in refused.captured_queries + saved.captured_queries
+                   if '"maps_lead"' in q['sql'] or '"maps_voicecalllog"' in q['sql']]
+        self.assertGreaterEqual(len(touched), 6)
+        for sql in touched:
+            ours = (f'"organization_id" = {self.ventana.id}' in sql or f'"organization_id") = {self.ventana.id}' in sql
+                    or (sql.startswith('INSERT') and f', {self.ventana.id}' in sql))
+            self.assertTrue(ours, sql)
+            self.assertNotIn(f'"organization_id" = {self.sunshine.id}', sql)
+
     def test_a_ventana_apply_leaves_team_sunshine_as_it_was_and_sends_nothing(self):
-        WebhookConfig.objects.create(name='Ventana dispo', trigger='disposition_changed', organization=self.ventana,
-                                     url='https://hub.example.invalid/ventana', fields=['id'])
-        WebhookConfig.objects.create(name='TS dispo', trigger='disposition_changed', organization=self.sunshine,
-                                     url='https://hub.example.invalid/sunshine', fields=['id', 'disposition'])
-        WebhookConfig.objects.create(name='TS appt', trigger='appt_rescheduled', organization=self.sunshine,
-                                     url='https://hub.example.invalid/sunshine-appt', fields=['id'])
+        # every trigger configured for both orgs: whatever apply fired would show
+        for trigger, _ in WebhookConfig.TRIGGER_CHOICES:
+            WebhookConfig.objects.create(name=f'V {trigger}', trigger=trigger, organization=self.ventana,
+                                         url=f'https://hub.example.invalid/ventana/{trigger}', fields=['id'])
+            WebhookConfig.objects.create(name=f'TS {trigger}', trigger=trigger, organization=self.sunshine,
+                                         url=f'https://hub.example.invalid/sunshine/{trigger}', fields=['id', 'disposition'])
         ts_before = [self.snapshot(x) for x in Lead.all_objects.filter(organization=self.sunshine).order_by('id')]
         ts_logs = list(VoiceCallLog.all_objects.filter(organization=self.sunshine).values_list('id', flat=True))
-        timers = _ImmediateTimers()
-        with mock.patch('maps.views.threading.Timer', timers), \
+        fired = mock.Mock(wraps=alfred_text.fire_webhooks)
+
+        def no_network(*args, **kwargs):
+            raise AssertionError('apply opened a network connection')
+        with mock.patch('maps.alfred_text.fire_webhooks', fired), \
                 mock.patch('maps.views.urllib.request.urlopen') as urlopen, \
                 mock.patch('maps.views.send_sms') as sms, mock.patch('maps.views.send_sms_with_result') as sms2, \
-                mock.patch('urllib.request.urlopen', urlopen):
+                mock.patch('socket.socket.connect', no_network):
             urlopen.return_value.status = 200
             urlopen.return_value.read.return_value = b'ok'
             r = self.apply([self.one({'disposition': 'follow_up', 'sat': True, 'follow_up_date': '2026-10-22',
                                       'follow_up_time': '18:00', 'call_notes': 'Talk to wife'},
+                                     said='Vera follow up Thu Oct 22 6 PM, move to Fri Oct 23 10 AM',
                                      move={'date': '2026-10-23', 'time': '10:00'})])
             self.assertEqual(r.status_code, 200, r.content)
-            timers.run()
-        # the one thing that went anywhere: Ventana's own disposition webhook, as a text's write fires it
-        self.assertEqual([c.args[0].full_url for c in urlopen.call_args_list], ['https://hub.example.invalid/ventana'])
-        self.assertFalse(any('twilio' in c.args[0].full_url for c in urlopen.call_args_list))
+            self.timers.run()
+        # the one thing that went anywhere: Ventana's own disposition webhook, as a text's write fires it — no
+        # appointment_changed or appt_rescheduled for the move, no sat or follow-up trigger, nothing of Team Sunshine's
+        self.assertEqual([c.args[0] for c in fired.call_args_list], ['disposition_changed'])
+        self.assertEqual([c.args[0].full_url for c in urlopen.call_args_list],
+                         ['https://hub.example.invalid/ventana/disposition_changed'])
         sms.assert_not_called()
         sms2.assert_not_called()
         self.assertEqual(GHLWebhookLog.objects.filter(organization=self.sunshine).count(), 0)
-        self.assertEqual(GHLWebhookLog.objects.filter(organization=self.ventana, webhook_type='appt_rescheduled').count(), 0)
+        self.assertEqual(list(GHLWebhookLog.objects.values_list('webhook_type', flat=True)), ['disposition_changed'])
         # Team Sunshine's leads and call logs exactly as before
         self.assertEqual([self.snapshot(x) for x in Lead.all_objects.filter(organization=self.sunshine).order_by('id')],
                          ts_before)
